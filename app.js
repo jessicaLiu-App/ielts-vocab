@@ -9,7 +9,7 @@ const addDays = n => { const d = new Date(); d.setDate(d.getDate() + n); return 
 const fmtDate = s => s ? new Date(s).toLocaleString("zh-CN", { timeZone: "America/Toronto" }) : "—";
 const isDue = iso => !iso || new Date(iso) <= new Date();
 
-let S = { student: null, words: [], examples: [], sets: [], lwordsBySet: {}, wprog: {}, lprog: {},
+let S = { student: null, sessionId: null, words: [], examples: [], sets: [], lwordsBySet: {}, wprog: {}, lprog: {},
   tier: 1, cardList: [], cardIdx: 0, cardFlipped: false,
   quiz: null, listen: null };
 
@@ -50,8 +50,12 @@ async function doLogin(auto) {
     if (st.disabled) { err.textContent = "这个学习码已被停用，请联系 Jessica 老师。"; err.classList.remove("hidden"); if (auto) { try { localStorage.removeItem("ielts_code"); } catch (e) {} } return; }
     await sb("students?id=eq." + st.id, "PATCH", { login_count: (st.login_count || 0) + 1, last_login_at: new Date().toISOString() });
     st.login_count = (st.login_count || 0) + 1;
-    try { await sb("login_history", "POST", { student_id: st.id }); } catch (e) { /* 登录记录失败不影响登录 */ }
+    try {
+      const lh = await sb("login_history", "POST", { student_id: st.id }, "return=representation");
+      S.sessionId = (lh && lh[0] && lh[0].id) || null; // 本次登录的会话 id，测验/听写成绩归属到它
+    } catch (e) { S.sessionId = null; /* 登录记录失败不影响登录，成绩只是不归属到本次登录 */ }
     S.student = st;
+    lastActive = Date.now(); // 登录成功即记一次活动，自动退出计时从这里开始
     await enterApp();
   } catch (e) {
     err.textContent = "登录时出了点问题，请稍后再试（" + esc(e.message) + "）。";
@@ -60,12 +64,25 @@ async function doLogin(auto) {
 }
 function doLogout() {
   S.student = null;
+  S.sessionId = null;
   $("view-app").classList.add("hidden");
   $("view-login").classList.remove("hidden");
   $("login-code").value = "";
   try { sessionStorage.removeItem("ielts_code"); } catch (e) {}
   try { localStorage.removeItem("ielts_code"); } catch (e) {}
 }
+/* ---- 1 小时无操作自动退出 ---- */
+let lastActive = Date.now();
+function touchActivity() { lastActive = Date.now(); }
+["click", "keydown", "touchstart"].forEach(ev => document.addEventListener(ev, touchActivity, { passive: true }));
+setInterval(() => {
+  if (S.student && Date.now() - lastActive > 60 * 60 * 1000) {
+    doLogout();
+    const err = $("login-error");
+    err.textContent = "你已超过 1 小时没有操作，已自动退出登录，请重新输入学习码。";
+    err.classList.remove("hidden");
+  }
+}, 60 * 1000);
 async function enterApp() {
   $("view-login").classList.add("hidden");
   $("view-app").classList.remove("hidden");
@@ -296,7 +313,11 @@ async function finishQuiz() {
     "<button id='btn-quiz-again'>再测一次</button>";
   $("btn-quiz-again").onclick = () => { $("quiz-result").classList.add("hidden"); $("quiz-setup").classList.remove("hidden"); };
   try {
-    const att = await sb("quiz_attempts", "POST", { student_id: S.student.id, mode: S.quiz.mode, total, correct }, "return=representation");
+    const body = { student_id: S.student.id, mode: S.quiz.mode, total, correct };
+    if (S.sessionId) body.login_id = S.sessionId;
+    let att;
+    try { att = await sb("quiz_attempts", "POST", body, "return=representation"); }
+    catch (e) { att = await sb("quiz_attempts", "POST", { student_id: S.student.id, mode: S.quiz.mode, total, correct }, "return=representation"); } // 会话字段不存在时（如 SQL 未跑）去掉它重试，成绩不丢
     const attemptId = att && att[0] && att[0].id;
     if (attemptId && S.quiz.answers.length) {
       await sb("quiz_answers", "POST", S.quiz.answers.map(a => ({ attempt_id: attemptId, word_id: a.word_id, example_id: a.example_id, given: a.given, correct: a.correct })));
@@ -433,12 +454,17 @@ async function finishListen() {
   $("listen-run").classList.add("hidden");
   const res = $("listen-result");
   res.classList.remove("hidden");
-  res.innerHTML = "<h2>听写完成 🎧</h2><p style='font-size:22px'>得分：<b>" + correct + " / " + total + "</b>（" + Math.round(correct / total * 100) + "%）</p>" +
+  const setLabel = (S.sets.find(s => s.id === S.listen.setId) || {}).label || S.listen.setId;
+  res.innerHTML = "<h2>" + esc(setLabel) + "听写完成 🎧</h2><p style='font-size:22px'>得分：<b>" + correct + " / " + total + "</b>（" + Math.round(correct / total * 100) + "%）</p>" +
     "<p class='muted'>拼错的词已安排明天复习，拼对的词按 1 / 3 / 7 / 14 / 30 天的间隔回来。</p>" +
     "<button id='btn-listen-again'>再练一组</button>";
   $("btn-listen-again").onclick = () => { $("listen-result").classList.add("hidden"); $("listen-setup").classList.remove("hidden"); };
   try {
-    const att = await sb("listening_attempts", "POST", { student_id: S.student.id, set_id: S.listen.setId, mode: S.listen.mode, total, correct }, "return=representation");
+    const body = { student_id: S.student.id, set_id: S.listen.setId, mode: S.listen.mode, total, correct };
+    if (S.sessionId) body.login_id = S.sessionId;
+    let att;
+    try { att = await sb("listening_attempts", "POST", body, "return=representation"); }
+    catch (e) { att = await sb("listening_attempts", "POST", { student_id: S.student.id, set_id: S.listen.setId, mode: S.listen.mode, total, correct }, "return=representation"); } // 会话字段不存在时（如 SQL 未跑）去掉它重试，成绩不丢
     const attemptId = att && att[0] && att[0].id;
     if (attemptId && S.listen.answers.length) {
       await sb("listening_answers", "POST", S.listen.answers.map(a => ({ attempt_id: attemptId, word_id: a.word_id, given: a.given, correct: a.correct })));
@@ -537,20 +563,40 @@ async function renderTeacher() {
   $("teacher-wrong").innerHTML = top.length
     ? top.map(([w, c]) => '<span class="pill">' + esc(w) + " ×" + c + "</span>").join("")
     : '<p class="muted">还没有错词记录。</p>';
-  // 每次登录 + 每次测验（各取最近 10 次）
+  // 每次登录的学习记录：每次登录为一个会话，列出该次登录内完成的测验/听写及准确率
   const histEl = $("teacher-history");
   if (histEl) {
     const quizMode = { gloss: "释义", synonym: "同义", sentence: "例句", review: "错词重练" };
     const listenMode = { sequential: "顺序", random: "随机", due: "到期复习" };
     const acc = a => a.total ? Math.round(a.correct / a.total * 100) + "%" : "—";
-    histEl.innerHTML = T.students.map(st => {
+    const sessionHtml = (st) => {
       const logins = T.logins.filter(l => l.student_id === st.id).slice(0, 10);
-      const qa = T.quizAtt.filter(a => a.student_id === st.id).slice(0, 10);
-      const la = T.listenAtt.filter(a => a.student_id === st.id).slice(0, 10);
-      const loginHtml = logins.length ? logins.map(l => "<li>" + fmtDate(l.logged_in_at) + "</li>").join("") : "<li class='muted'>新功能上线后还没有登录记录</li>";
-      const quizHtml = qa.length ? qa.map(a => "<li>" + fmtDate(a.created_at) + " · 测验（" + esc(quizMode[a.mode] || a.mode) + "） " + a.correct + "/" + a.total + " · " + acc(a) + "</li>").join("") : "<li class='muted'>还没有测验记录</li>";
-      const listenHtml = la.length ? la.map(a => { const label = (S.sets.find(s => s.id === a.set_id) || {}).label || a.set_id; return "<li>" + fmtDate(a.created_at) + " · 听写（" + esc(label) + " · " + esc(listenMode[a.mode] || a.mode) + "） " + a.correct + "/" + a.total + " · " + acc(a) + "</li>"; }).join("") : "<li class='muted'>还没有听写记录</li>";
-      return "<div style='border-top:1px solid var(--line);padding-top:10px;margin-top:10px'><h4 style='margin:0 0 6px'>" + esc(st.name) + (st.is_teacher ? "（老师）" : "") + "</h4><p class='muted' style='margin:4px 0'>最近登录（最多 10 次）：</p><ul>" + loginHtml + "</ul><p class='muted' style='margin:4px 0'>最近测验（最多 10 次）：</p><ul>" + quizHtml + "</ul><p class='muted' style='margin:4px 0'>最近听写（最多 10 次）：</p><ul>" + listenHtml + "</ul></div>";
+      if (!logins.length) return "<p class='muted'>新功能上线后还没有登录记录</p>";
+      return logins.map(l => {
+        const qa = T.quizAtt.filter(a => a.login_id === l.id).sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+        const la = T.listenAtt.filter(a => a.login_id === l.id).sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+        const items = [];
+        qa.forEach(a => items.push({ t: a.created_at, html: "测验（" + esc(quizMode[a.mode] || a.mode) + "） " + a.correct + "/" + a.total + " · " + acc(a), correct: a.correct, total: a.total }));
+        la.forEach(a => { const label = (S.sets.find(s => s.id === a.set_id) || {}).label || a.set_id; items.push({ t: a.created_at, html: "听写（" + esc(label) + " · " + esc(listenMode[a.mode] || a.mode) + "） " + a.correct + "/" + a.total + " · " + acc(a), correct: a.correct, total: a.total }); });
+        items.sort((a, b) => new Date(a.t) - new Date(b.t));
+        if (!items.length) return "<div style='margin:6px 0 12px'><b>" + fmtDate(l.logged_in_at) + "</b><ul><li class='muted'>本次登录没有完成测验或听写</li></ul></div>";
+        const tot = items.reduce((s, x) => s + x.total, 0), cor = items.reduce((s, x) => s + x.correct, 0);
+        const sum = tot ? "（共 " + items.length + " 项练习，本次正确率 " + Math.round(cor / tot * 100) + "%）" : "";
+        return "<div style='margin:6px 0 12px'><b>" + fmtDate(l.logged_in_at) + "</b> " + esc(sum) + "<ul>" + items.map(x => "<li>" + fmtDate(x.t) + " · " + x.html + "</li>").join("") + "</ul></div>";
+      }).join("");
+    };
+    const oldHtml = (st) => {
+      const qa = T.quizAtt.filter(a => a.student_id === st.id && (a.login_id === null || a.login_id === undefined)).slice(0, 10);
+      const la = T.listenAtt.filter(a => a.student_id === st.id && (a.login_id === null || a.login_id === undefined)).slice(0, 10);
+      if (!qa.length && !la.length) return "";
+      const lines = [];
+      qa.forEach(a => lines.push({ t: a.created_at, html: "测验（" + esc(quizMode[a.mode] || a.mode) + "） " + a.correct + "/" + a.total + " · " + acc(a) }));
+      la.forEach(a => { const label = (S.sets.find(s => s.id === a.set_id) || {}).label || a.set_id; lines.push({ t: a.created_at, html: "听写（" + esc(label) + " · " + esc(listenMode[a.mode] || a.mode) + "） " + a.correct + "/" + a.total + " · " + acc(a) }); });
+      lines.sort((a, b) => new Date(b.t) - new Date(a.t));
+      return "<p class='muted' style='margin:8px 0 4px'>旧记录（会话功能上线前做的练习，未归属到某次登录，最多 10 条）：</p><ul>" + lines.slice(0, 10).map(x => "<li>" + fmtDate(x.t) + " · " + x.html + "</li>").join("") + "</ul>";
+    };
+    histEl.innerHTML = T.students.map(st => {
+      return "<div style='border-top:1px solid var(--line);padding-top:10px;margin-top:10px'><h4 style='margin:0 0 6px'>" + esc(st.name) + (st.is_teacher ? "（老师）" : "") + "</h4><p class='muted' style='margin:4px 0'>最近 10 次登录，每次登录内完成的练习：</p>" + sessionHtml(st) + oldHtml(st) + "</div>";
     }).join("");
   }
   const sel = $("manage-student");
